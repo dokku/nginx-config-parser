@@ -5,6 +5,7 @@
 package nginxconfig
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
@@ -42,8 +43,12 @@ func (p *parser) skipLuaBlock() error {
 				open += 2
 			}
 
-			closer := "]" + string(p.data[open+1:matchEnd-1]) + "]"
-			index := strings.Index(string(p.data[matchEnd:]), closer)
+			closer := []byte("]" + string(p.data[open+1:matchEnd-1]) + "]")
+			searchEnd := min(len(p.data), searchStart+luaBlockWindow+len(closer))
+			index := bytes.Index(p.data[matchEnd:searchEnd], closer)
+			if index < 0 && searchEnd < len(p.data) {
+				return fmt.Errorf("lua code block has a string, comment or stretch of code without braces longer than %d bytes, which cannot be checked", luaBlockWindow)
+			}
 			if index < 0 {
 				return fmt.Errorf(`Lua code block missing the closing long bracket "%s"`, closer)
 			}

@@ -7,6 +7,27 @@ import (
 )
 
 // names returns the directive names and arguments of statements and their blocks, one line per statement, indented by depth
+// statementShape is a statement's token values and block structure, without source positions or Lua bodies
+type statementShape struct {
+	Values  []string
+	IsBlock bool
+	IsLua   bool
+	Block   []statementShape
+}
+
+// shapes returns the token values and block structure of statements, for comparing two parses
+func shapes(statements []*Statement) []statementShape {
+	result := []statementShape{}
+	for _, statement := range statements {
+		values := []string{}
+		for _, token := range statement.Tokens {
+			values = append(values, token.Value)
+		}
+		result = append(result, statementShape{Values: values, IsBlock: statement.IsBlock, IsLua: statement.IsLuaBlock, Block: shapes(statement.Block)})
+	}
+	return result
+}
+
 func names(statements []*Statement, depth int) []string {
 	lines := []string{}
 	for _, statement := range statements {
@@ -180,7 +201,7 @@ func FuzzParse(f *testing.F) {
 			t.Fatalf("rebuilt config failed to parse: %v\n%s", err, rebuilt.String())
 		}
 
-		if !reflect.DeepEqual(names(again, 0), names(statements, 0)) {
+		if !reflect.DeepEqual(shapes(again), shapes(statements)) {
 			t.Fatalf("rebuilt config parsed differently:\n%q\n%q", names(statements, 0), names(again, 0))
 		}
 	})
@@ -226,5 +247,28 @@ func TestParseRejectsNULBytes(t *testing.T) {
 	_, err := Parse([]byte("a;\nb;\nc \x00;\n"), "test.conf")
 	if err == nil || !strings.Contains(err.Error(), "test.conf:3:") {
 		t.Fatalf("expected the error to name line 3, got %v", err)
+	}
+}
+
+func TestParseRefusesParametersPastTheReadBuffer(t *testing.T) {
+	long := strings.Repeat("x", maxTokenLength+1)
+	cases := map[string]string{
+		"bare parameter":   "a " + long + ";\n",
+		"quoted parameter": "a \"" + long + "\";\n",
+		"directive name":   long + ";\n",
+		"comment":          "# " + long + "\na;\n",
+	}
+
+	for name, config := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(config), "test.conf"); err == nil {
+				t.Errorf("expected a %d byte token to be refused", maxTokenLength+1)
+			}
+		})
+	}
+
+	fits := strings.Repeat("x", maxTokenLength-10)
+	if _, err := Parse([]byte("a "+fits+";\n# "+fits+"\n"), "test.conf"); err != nil {
+		t.Errorf("expected tokens shorter than the limit to parse: %v", err)
 	}
 }

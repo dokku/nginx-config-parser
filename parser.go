@@ -178,6 +178,11 @@ func isSpace(ch byte) bool {
 }
 
 // readToken reads the tokens of one statement, following ngx_conf_read_token byte for byte, and returns the line its first token starts on
+// maxTokenLength is the longest parameter or comment the parser accepts. nginx reads a config in
+// 4096-byte buffers and refuses a parameter that does not fit once its buffer is refilled, which happens
+// when less than half the buffer remains, so anything longer than half the buffer is refused.
+const maxTokenLength = 2048
+
 func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 	tokens := []Token{}
 	line := p.line
@@ -200,6 +205,10 @@ func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 
 		ch := p.data[p.pos]
 		p.pos++
+
+		if (!lastSpace || sharpComment) && p.pos-start > maxTokenLength {
+			return nil, 0, 0, fmt.Errorf("parameter or comment longer than %d bytes, which nginx may refuse depending on where its read buffer is refilled", maxTokenLength)
+		}
 
 		if ch == '\n' {
 			p.line++

@@ -45,9 +45,23 @@ func TestIncludeFiles(t *testing.T) {
 }
 
 func TestIncludeFilesRefusesPatternsGlobReadsDifferently(t *testing.T) {
-	for _, value := range []string{"conf.d/[ab].conf", "conf.d/[!a].conf", `conf.d/\*.conf`} {
+	for _, value := range []string{"conf.d/[ab].conf", "conf.d/[!a].conf", `conf.d/\*.conf`, "conf.d/?.conf", "conf.d/a?.conf"} {
 		if _, err := IncludeFiles(value, "/etc/nginx"); err == nil {
 			t.Errorf("expected %q to be refused", value)
+		}
+	}
+}
+
+func TestIncludeFilesRefusesPathsGoWouldClean(t *testing.T) {
+	for _, value := range []string{"", "conf.d/", "/etc/nginx/conf.d/", "link/../mime.types", "./mime.types", "conf.d//a.conf", "/etc//nginx/*.conf", "/etc/nginx/conf.d/../x.conf"} {
+		if _, err := IncludeFiles(value, "/etc/nginx"); err == nil {
+			t.Errorf("expected %q to be refused", value)
+		}
+	}
+
+	for _, value := range []string{"mime.types", "/etc/nginx/mime.types", "conf.d/*.conf"} {
+		if _, err := IncludeFiles(value, "/etc/nginx"); err != nil {
+			t.Errorf("expected %q to be accepted, got %v", value, err)
 		}
 	}
 }

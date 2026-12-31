@@ -40,6 +40,10 @@ The differential tests compare the parser with a real nginx binary on random inp
 NGINX_DIFFERENTIAL=1 NGINX_LUA_MODULE='/etc/nginx/modules-enabled/*.conf' go test -run TestDifferential -v ./
 ```
 
+`NGINX_LUA_MODULE` is a file to include that loads lua-nginx-module. Leave it unset to skip the Lua tests, or point it at an empty file for an nginx with the module built in, such as OpenResty. `NGINX_BINARY` names another nginx binary to test against.
+
+CI runs them against nginx 1.18.0 on Ubuntu 22.04, which has no lua-nginx-module package, nginx 1.24.0 on Ubuntu 24.04, nginx 1.28.3 on Ubuntu 26.04, the latest nginx mainline release, and the latest OpenResty release.
+
 ## License
 
 MIT, see [LICENSE](LICENSE). Parts of the parser are translated from nginx and follow lua-nginx-module, both BSD licensed; their notices are in [NOTICE](NOTICE).

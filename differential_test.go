@@ -1,6 +1,7 @@
 package nginxconfig
 
 import (
+	"errors"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -31,15 +32,23 @@ func nginxBinary(t *testing.T) string {
 		t.Skip("NGINX_DIFFERENTIAL is not set")
 	}
 
-	path, err := exec.LookPath("nginx")
+	name := os.Getenv("NGINX_BINARY")
+	if name == "" {
+		name = "nginx"
+	}
+
+	path, err := exec.LookPath(name)
 	if err != nil {
 		t.Fatalf("nginx is not installed: %v", err)
 	}
 	return path
 }
 
-// nginxEmerg matches the first error nginx reports while testing a config
-var nginxEmerg = regexp.MustCompile(`(?s)\[emerg\] (.*?) in [^ \n]+:(\d+)\n`)
+// nginxSupportsErrorLogFlag returns whether nginx accepts -e, which nginx 1.19.5 added, by reading its help text
+func nginxSupportsErrorLogFlag(nginx string) bool {
+	output, _ := exec.Command(nginx, "-h").CombinedOutput()
+	return strings.Contains(string(output), "-e filename")
+}
 
 // runNginxTest runs nginx -t on a config and returns its first error message and line
 func runNginxTest(t *testing.T, nginx string, dir string, config string) (string, int) {
@@ -49,9 +58,21 @@ func runNginxTest(t *testing.T, nginx string, dir string, config string) (string
 		t.Fatal(err)
 	}
 
-	output, _ := exec.Command(nginx, "-t", "-q", "-e", "/dev/null", "-p", dir, "-c", path).CombinedOutput()
-	match := nginxEmerg.FindStringSubmatch(string(output))
+	args := []string{"-t", "-q", "-p", dir, "-c", path}
+	if nginxSupportsErrorLogFlag(nginx) {
+		args = append(args, "-e", "/dev/null")
+	}
+	output, err := exec.Command(nginx, args...).CombinedOutput()
+	pattern := regexp.MustCompile(`(?s)\[(?:emerg|error)\] (.*?) in ` + regexp.QuoteMeta(path) + `:(\d+)\n`)
+	match := pattern.FindStringSubmatch(string(output))
 	if match == nil {
+		var exitErr *exec.ExitError
+		if err != nil && !(errors.As(err, &exitErr) && exitErr.ExitCode() == 1 && (strings.Contains(string(output), "[emerg]") || strings.Contains(string(output), "[error]"))) {
+			t.Fatalf("nginx -t failed without a config error to compare: %v\n%s", err, output)
+		}
+		if err != nil {
+			t.Fatalf("nginx -t reported an error outside %s:\n%s", path, output)
+		}
 		return "", 0
 	}
 

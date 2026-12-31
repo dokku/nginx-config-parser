@@ -26,11 +26,56 @@ jobs:
         run: go test -count=1 ./...
       - name: fuzz
         run: go test -run '^$' -fuzz FuzzParse -fuzztime 60s ./
-      - name: install nginx
-        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nginx libnginx-mod-http-lua
+
+  differential:
+    name: differential (${{ matrix.name }})
+    runs-on: ubuntu-24.04
+    container: ${{ matrix.image }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: ubuntu 22.04
+            image: ubuntu:22.04
+            packages: nginx
+            lua-module: ""
+          - name: ubuntu 24.04
+            image: ubuntu:24.04
+            packages: nginx libnginx-mod-http-lua
+            lua-module: /etc/nginx/modules-enabled/*.conf
+          - name: ubuntu 26.04
+            image: ubuntu:26.04
+            packages: nginx libnginx-mod-http-lua
+            lua-module: /etc/nginx/modules-enabled/*.conf
+          - name: nginx mainline
+            image: nginx:mainline
+            packages: ""
+            lua-module: ""
+          - name: openresty
+            image: openresty/openresty:latest
+            packages: ""
+            binary: /usr/local/openresty/nginx/sbin/nginx
+            lua-module: /tmp/no-modules.conf
+    steps:
+      - name: install nginx and tools
+        env:
+          PACKAGES: ${{ matrix.packages }}
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y ca-certificates git $PACKAGES
+          touch /tmp/no-modules.conf
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: nginx version
+        run: ${NGINX_BINARY:-nginx} -V
+        env:
+          NGINX_BINARY: ${{ matrix.binary }}
       - name: differential
         env:
+          NGINX_BINARY: ${{ matrix.binary }}
           NGINX_DIFFERENTIAL: "1"
           NGINX_DIFFERENTIAL_CASES: "20000"
-          NGINX_LUA_MODULE: /etc/nginx/modules-enabled/*.conf
+          NGINX_LUA_MODULE: ${{ matrix.lua-module }}
         run: go test -count=1 -run TestDifferential -v ./

@@ -112,3 +112,15 @@ func TestLuaBlockRefusesStepsPastTheReadBuffer(t *testing.T) {
 		t.Errorf("expected a long body made of short steps to parse: %v", err)
 	}
 }
+
+func TestLuaBlockManyLongStringsParseQuickly(t *testing.T) {
+	body := strings.Repeat("x = [==[ab]==]\n", 20000)
+	if _, err := Parse([]byte("content_by_lua_block {"+body+"}\n"), "test.conf"); err != nil {
+		t.Fatalf("expected many short long strings to parse: %v", err)
+	}
+
+	unclosed := "x = [==[" + strings.Repeat("a", luaBlockWindow*4)
+	if _, err := Parse([]byte("content_by_lua_block {"+unclosed+"}\n"), "test.conf"); err == nil {
+		t.Fatal("expected a long string with no closer inside the window to be refused")
+	}
+}
