@@ -6,6 +6,7 @@
 package nginxconfig
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -96,6 +97,11 @@ func ParseFile(path string) ([]*Statement, error) {
 // are skipped the way lua-nginx-module's lexer skips them, so the statements match the ones nginx builds.
 // Input that nginx rejects while reading the file returns an error
 func Parse(data []byte, file string) ([]*Statement, error) {
+	if index := bytes.IndexByte(data, 0); index >= 0 {
+		line := 1 + bytes.Count(data[:index], []byte("\n"))
+		return nil, fmt.Errorf("%s:%d: config contains a NUL byte, which nginx's file calls would read as the end of a path", file, line)
+	}
+
 	parser := &parser{data: data, file: file, line: 1}
 	statements, err := parser.parseBlock(false)
 	if err != nil {

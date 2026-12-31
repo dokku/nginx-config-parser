@@ -204,3 +204,27 @@ func writeStatements(output *strings.Builder, statements []*Statement) {
 		output.WriteString("}\n")
 	}
 }
+
+func TestParseRejectsNULBytes(t *testing.T) {
+	cases := map[string]string{
+		"quoted log path":   "error_log \"/etc/cron.d/x\x00/../../../var/log/nginx/a\";\n",
+		"bare log path":     "access_log /etc/cron.d/x\x00/../../../var/log/nginx/a;\n",
+		"include glob":      "include \"/any/file\x00*\";\n",
+		"comment":           "# a\x00b\nadd_header X 1;\n",
+		"lua block":         "content_by_lua_block { ngx.say(\"\x00\") }\n",
+		"after other lines": "a;\nb;\nc \x00;\n",
+	}
+
+	for name, config := range cases {
+		t.Run(name, func(t *testing.T) {
+			if _, err := Parse([]byte(config), "test.conf"); err == nil {
+				t.Fatalf("expected a config with a NUL byte to be rejected: %q", config)
+			}
+		})
+	}
+
+	_, err := Parse([]byte("a;\nb;\nc \x00;\n"), "test.conf")
+	if err == nil || !strings.Contains(err.Error(), "test.conf:3:") {
+		t.Fatalf("expected the error to name line 3, got %v", err)
+	}
+}
