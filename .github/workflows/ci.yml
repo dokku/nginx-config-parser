@@ -1,0 +1,36 @@
+---
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+      - name: vet
+        run: go vet ./...
+      - name: format
+        run: test -z "$(gofmt -l .)"
+      - name: test
+        run: go test -count=1 ./...
+      - name: fuzz
+        run: go test -run '^$' -fuzz FuzzParse -fuzztime 60s ./
+      - name: install nginx
+        run: sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y nginx libnginx-mod-http-lua
+      - name: differential
+        env:
+          NGINX_DIFFERENTIAL: "1"
+          NGINX_DIFFERENTIAL_CASES: "20000"
+          NGINX_LUA_MODULE: /etc/nginx/modules-enabled/*.conf
+        run: go test -count=1 -run TestDifferential -v ./

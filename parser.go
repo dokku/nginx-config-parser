@@ -1,0 +1,370 @@
+// Portions of this file are a translation of src/core/ngx_conf_file.c from nginx,
+// Copyright (C) 2002-2021 Igor Sysoev and Copyright (C) 2011-2022 Nginx, Inc.,
+// used under the BSD 2-clause license reproduced in NOTICE.
+
+// Package nginxconfig parses nginx config files the way nginx itself reads them
+package nginxconfig
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"strings"
+)
+
+// Token is one token of an nginx config file, as nginx reads it
+type Token struct {
+	// Raw is the token exactly as written, including any quotes around it
+	Raw string
+
+	// Value is the token after nginx removes its quotes and escapes
+	Value string
+}
+
+// Statement is one directive of an nginx config file, with the block it opens
+type Statement struct {
+	// File is the config file the directive is written in
+	File string
+
+	// Line is the line the directive starts on
+	Line int
+
+	// Tokens are the directive name and its arguments
+	Tokens []Token
+
+	// IsBlock is set when the directive opens a block
+	IsBlock bool
+
+	// Block holds the directives inside the block
+	Block []*Statement
+
+	// IsLuaBlock is set when the block is a body of Lua code read by the lua-nginx-module lexer, which is not parsed as directives
+	IsLuaBlock bool
+}
+
+// Name returns the directive name, after nginx removes its quotes and escapes
+func (s *Statement) Name() string {
+	return s.Tokens[0].Value
+}
+
+// Args returns the directive arguments, after nginx removes their quotes and escapes
+func (s *Statement) Args() []string {
+	args := make([]string, 0, len(s.Tokens)-1)
+	for _, token := range s.Tokens[1:] {
+		args = append(args, token.Value)
+	}
+	return args
+}
+
+// luaBlockWindow is the shortest stretch of a Lua block that lua-nginx-module has in its read buffer at once.
+// nginx reads config files through a 4096 byte buffer, and the module refills it whenever less than half is left,
+// so each match is only found the same way as in the whole file when it ends within this many bytes of where the search started
+const luaBlockWindow = 2048
+
+// valueBlocks are core nginx blocks whose entries nginx reads as values with its own parser instead of as directives.
+// nginx follows include inside map, geo and types, but no other entry in these blocks is a directive
+var valueBlocks = map[string]bool{
+	"charset_map":   true,
+	"geo":           true,
+	"map":           true,
+	"split_clients": true,
+	"types":         true,
+}
+
+// IsValueBlock returns whether the entries of a block are values that nginx reads with its own parser instead of directives
+func IsValueBlock(name string) bool {
+	return valueBlocks[name]
+}
+
+// IsLuaBlockDirective returns whether a directive that opens a block has a body of Lua code that lua-nginx-module reads with its own lexer
+func IsLuaBlockDirective(name string) bool {
+	return strings.HasSuffix(name, "_by_lua_block")
+}
+
+// ParseFile reads and parses one nginx config file, without following includes
+func ParseFile(path string) ([]*Statement, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	return Parse(data, path)
+}
+
+// Parse parses one nginx config file the way nginx does, without following includes.
+// Tokens are read as nginx's ngx_conf_read_token reads them, and the bodies of Lua block directives
+// are skipped the way lua-nginx-module's lexer skips them, so the statements match the ones nginx builds.
+// Input that nginx rejects while reading the file returns an error
+func Parse(data []byte, file string) ([]*Statement, error) {
+	parser := &parser{data: data, file: file, line: 1}
+	statements, err := parser.parseBlock(false)
+	if err != nil {
+		return nil, fmt.Errorf("%s:%d: %w", file, parser.line, err)
+	}
+
+	return statements, nil
+}
+
+// parser holds the position while parsing one nginx config file
+type parser struct {
+	data []byte
+	file string
+	pos  int
+	line int
+}
+
+// tokenResult is how a run of ngx_conf_read_token ends
+type tokenResult int
+
+const (
+	statementDone tokenResult = iota
+	blockStart
+	blockDone
+	fileDone
+)
+
+// parseBlock parses statements until the end of the block or file, as ngx_conf_parse does
+func (p *parser) parseBlock(inBlock bool) ([]*Statement, error) {
+	statements := []*Statement{}
+	for {
+		tokens, line, result, err := p.readToken()
+		if err != nil {
+			return nil, err
+		}
+
+		switch result {
+		case fileDone:
+			if inBlock {
+				return nil, errors.New(`unexpected end of file, expecting "}"`)
+			}
+			return statements, nil
+		case blockDone:
+			if !inBlock {
+				return nil, errors.New(`unexpected "}"`)
+			}
+			return statements, nil
+		}
+
+		statement := &Statement{File: p.file, Line: line, Tokens: tokens}
+		if result == blockStart {
+			statement.IsBlock = true
+			if IsLuaBlockDirective(statement.Name()) {
+				statement.IsLuaBlock = true
+				if err := p.skipLuaBlock(); err != nil {
+					return nil, err
+				}
+			} else {
+				block, err := p.parseBlock(true)
+				if err != nil {
+					return nil, err
+				}
+				statement.Block = block
+			}
+		}
+
+		statements = append(statements, statement)
+	}
+}
+
+// isSpace returns whether a byte separates tokens in an nginx config
+func isSpace(ch byte) bool {
+	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
+}
+
+// readToken reads the tokens of one statement, following ngx_conf_read_token byte for byte, and returns the line its first token starts on
+func (p *parser) readToken() ([]Token, int, tokenResult, error) {
+	tokens := []Token{}
+	line := p.line
+	needSpace := false
+	lastSpace := true
+	sharpComment := false
+	variable := false
+	quoted := false
+	sQuoted := false
+	dQuoted := false
+	start := p.pos
+
+	for {
+		if p.pos >= len(p.data) {
+			if len(tokens) > 0 || !lastSpace {
+				return nil, 0, 0, errors.New(`unexpected end of file, expecting ";" or "}"`)
+			}
+			return nil, line, fileDone, nil
+		}
+
+		ch := p.data[p.pos]
+		p.pos++
+
+		if ch == '\n' {
+			p.line++
+			if sharpComment {
+				sharpComment = false
+			}
+		}
+
+		if sharpComment {
+			continue
+		}
+
+		if quoted {
+			quoted = false
+			continue
+		}
+
+		if needSpace {
+			if isSpace(ch) {
+				lastSpace = true
+				needSpace = false
+				continue
+			}
+
+			if ch == ';' {
+				return tokens, line, statementDone, nil
+			}
+
+			if ch == '{' {
+				return tokens, line, blockStart, nil
+			}
+
+			if ch == ')' {
+				lastSpace = true
+				needSpace = false
+			} else {
+				return nil, 0, 0, fmt.Errorf(`unexpected "%c"`, ch)
+			}
+		}
+
+		if lastSpace {
+			start = p.pos - 1
+
+			if isSpace(ch) {
+				continue
+			}
+
+			if len(tokens) == 0 && ch != '#' {
+				line = p.line
+			}
+
+			switch ch {
+			case ';', '{':
+				if len(tokens) == 0 {
+					return nil, 0, 0, fmt.Errorf(`unexpected "%c"`, ch)
+				}
+
+				if ch == '{' {
+					return tokens, line, blockStart, nil
+				}
+				return tokens, line, statementDone, nil
+			case '}':
+				if len(tokens) != 0 {
+					return nil, 0, 0, errors.New(`unexpected "}"`)
+				}
+				return tokens, line, blockDone, nil
+			case '#':
+				sharpComment = true
+				continue
+			case '\\':
+				quoted = true
+				lastSpace = false
+				continue
+			case '"':
+				dQuoted = true
+				lastSpace = false
+				continue
+			case '\'':
+				sQuoted = true
+				lastSpace = false
+				continue
+			case '$':
+				variable = true
+				lastSpace = false
+				continue
+			default:
+				lastSpace = false
+			}
+
+			continue
+		}
+
+		if ch == '{' && variable {
+			continue
+		}
+
+		variable = false
+
+		if ch == '\\' {
+			quoted = true
+			continue
+		}
+
+		if ch == '$' {
+			variable = true
+			continue
+		}
+
+		found := false
+		if dQuoted {
+			if ch == '"' {
+				dQuoted = false
+				needSpace = true
+				found = true
+			}
+		} else if sQuoted {
+			if ch == '\'' {
+				sQuoted = false
+				needSpace = true
+				found = true
+			}
+		} else if isSpace(ch) || ch == ';' || ch == '{' {
+			lastSpace = true
+			found = true
+		}
+
+		if !found {
+			continue
+		}
+
+		raw := p.data[start : p.pos-1]
+		value := raw
+		if needSpace {
+			raw = p.data[start:p.pos]
+			value = p.data[start+1 : p.pos-1]
+		}
+		tokens = append(tokens, Token{Raw: string(raw), Value: unescapeToken(value)})
+
+		if ch == ';' {
+			return tokens, line, statementDone, nil
+		}
+
+		if ch == '{' {
+			return tokens, line, blockStart, nil
+		}
+	}
+}
+
+// unescapeToken removes the escapes nginx removes from a token
+func unescapeToken(raw []byte) string {
+	var value strings.Builder
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '\\' && i+1 < len(raw) {
+			switch raw[i+1] {
+			case '"', '\'', '\\':
+				i++
+			case 't':
+				value.WriteByte('\t')
+				i++
+				continue
+			case 'r':
+				value.WriteByte('\r')
+				i++
+				continue
+			case 'n':
+				value.WriteByte('\n')
+				i++
+				continue
+			}
+		}
+		value.WriteByte(raw[i])
+	}
+	return value.String()
+}
