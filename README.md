@@ -19,7 +19,7 @@ for _, statement := range statements {
 }
 ```
 
-Each `Statement` keeps its tokens both as written (`Token.Raw`, including quotes) and as nginx reads them (`Token.Value`, with quotes and escapes removed). Includes are not followed; `IncludeFiles` returns the files an `include` directive reads, in the order nginx reads them.
+Each `Statement` keeps its tokens both as written (`Token.Raw`, including quotes) and as nginx reads them (`Token.Value`, with quotes and escapes removed). Includes are not followed; `IncludeFiles` returns the files an `include` directive reads, in the order nginx reads them. `IncludeFilesFS` does the same through an `io/fs.FS` rooted at `/`, taking and returning absolute nginx paths, and `FSPath` converts such a path for that filesystem. `IncludeFiles` is `IncludeFilesFS` over `os.DirFS("/")`, so a relative include path needs an absolute conf root.
 
 ## Behavior
 
