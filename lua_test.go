@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // luaCases are Lua block bodies with where lua-nginx-module ends them, checked against nginx 1.24 with the Ubuntu lua module:
@@ -122,5 +123,47 @@ func TestLuaBlockManyLongStringsParseQuickly(t *testing.T) {
 	unclosed := "x = [==[" + strings.Repeat("a", luaBlockWindow*4)
 	if _, err := Parse([]byte("content_by_lua_block {"+unclosed+"}\n"), "test.conf"); err == nil {
 		t.Fatal("expected a long string with no closer inside the window to be refused")
+	}
+}
+
+func TestLuaBlockUnclosedShortStringsParseQuickly(t *testing.T) {
+	patterns := map[string]string{
+		"double quoted": `"` + `\"`,
+		"single quoted": `'` + `\'`,
+	}
+
+	for name, pattern := range patterns {
+		for _, size := range []int{1 << 20, 16 << 20} {
+			t.Run(fmt.Sprintf("%s %d bytes", name, size), func(t *testing.T) {
+				body := pattern[:1] + strings.Repeat(pattern[1:], size/2)
+				started := time.Now()
+				_, err := Parse([]byte("content_by_lua_block { "+body), "test.conf")
+				if elapsed := time.Since(started); elapsed > 5*time.Second {
+					t.Errorf("expected an unclosed string of %d bytes to be refused quickly, took %s", size, elapsed)
+				}
+				if err == nil || !strings.Contains(err.Error(), "longer than") {
+					t.Errorf("expected an unclosed string of %d bytes to be refused as too long, got %v", size, err)
+				}
+			})
+		}
+	}
+}
+
+func TestLuaBlockDoesNotCountBracesInAStringPastTheReadBuffer(t *testing.T) {
+	braces := luaBlockWindow * 2
+	body := `"` + strings.Repeat("{", braces) + "\n" + strings.Repeat("}", braces)
+	_, err := Parse([]byte("content_by_lua_block {"+body+"}\n"), "test.conf")
+	if err == nil || !strings.Contains(err.Error(), "longer than") {
+		t.Errorf("expected a string still open past the read buffer to be refused as too long, got %v", err)
+	}
+}
+
+func TestLuaBlockRefusesALongBracketPastTheReadBuffer(t *testing.T) {
+	code := strings.Repeat("x", luaBlockWindow*2)
+	for _, long := range []string{"[[a]]", "--[==[a]==]"} {
+		_, err := Parse([]byte("content_by_lua_block { "+code+long+" }\n"), "test.conf")
+		if err == nil || !strings.Contains(err.Error(), "longer than") {
+			t.Errorf("expected %q after a stretch longer than the read buffer to be refused, got %v", long, err)
+		}
 	}
 }

@@ -54,6 +54,10 @@ func TestParseWithOptionsSetsTheDepthLimit(t *testing.T) {
 	}
 
 	for _, unset := range []int{0, -1} {
+		if _, err := ParseWithOptions([]byte(nestedConfig(DefaultMaxDepth, "b;\n")), "test.conf", ParseOptions{MaxDepth: unset}); err != nil {
+			t.Errorf("expected MaxDepth %d to allow blocks nested %d deep: %v", unset, DefaultMaxDepth, err)
+		}
+
 		_, err := ParseWithOptions([]byte(nestedConfig(DefaultMaxDepth+1, "b;\n")), "test.conf", ParseOptions{MaxDepth: unset})
 		if err == nil {
 			t.Errorf("expected MaxDepth %d to use the default limit", unset)
@@ -92,7 +96,7 @@ func TestParseDeeplyNestedInputUsesBoundedMemory(t *testing.T) {
 		_, _ = Parse(justPast, "test.conf")
 	})
 	if deepAllocs > justPastAllocs {
-		t.Errorf("expected %d bytes of nesting to allocate no more than %d bytes of it, got %.0f and %.0f allocations", len(deep), len(justPast), deepAllocs, justPastAllocs)
+		t.Errorf("expected refusing %d bytes of nesting to make no more allocations than refusing %d bytes, got %.0f and %.0f allocations", len(deep), len(justPast), deepAllocs, justPastAllocs)
 	}
 
 	var before, after runtime.MemStats

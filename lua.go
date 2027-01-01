@@ -32,7 +32,11 @@ func (p *parser) skipLuaBlock() error {
 	level := 1
 	for {
 		searchStart := p.pos
-		token, matchStart, matchEnd, ok := nextLuaToken(p.data, p.pos)
+		limit := min(len(p.data), searchStart+luaBlockWindow+1)
+		token, matchStart, matchEnd, ok := nextLuaToken(p.data, p.pos, limit)
+		if !ok && limit < len(p.data) {
+			return fmt.Errorf("lua code block has a string, comment or stretch of code without braces longer than %d bytes, which cannot be checked", luaBlockWindow)
+		}
 		if !ok {
 			return errors.New("unexpected end of file, expecting terminating characters for lua code block")
 		}
@@ -74,9 +78,13 @@ func (p *parser) skipLuaBlock() error {
 	}
 }
 
-// nextLuaToken finds the leftmost match of lua-nginx-module's lexer patterns at or after pos, returning the pattern and where the match starts and ends.
+// nextLuaToken finds the leftmost match of lua-nginx-module's lexer patterns at or after pos and before limit, returning the pattern and where the match starts and ends.
 // The patterns, in order, are { } \[=*\[ --\[=*\[ \]=*\] --[^\n]* "(?:\\[^\n]|[^"\n\\])*" '(?:\\[^\n]|[^'\n\\])*'
-func nextLuaToken(data []byte, pos int) (luaToken, int, int, bool) {
+// A line comment or short string still open at a limit before the end of data is taken to end at the limit,
+// so the caller refuses it as too long rather than scanning on and counting the braces inside it
+func nextLuaToken(data []byte, pos int, limit int) (luaToken, int, int, bool) {
+	cut := limit < len(data)
+	data = data[:limit]
 	for i := pos; i < len(data); i++ {
 		switch data[i] {
 		case '{':
@@ -104,7 +112,7 @@ func nextLuaToken(data []byte, pos int) (luaToken, int, int, bool) {
 				return luaCommentLine, i, end, true
 			}
 		case '"', '\'':
-			if end, ok := matchLuaShortString(data, i); ok {
+			if end, ok := matchLuaShortString(data, i, cut); ok {
 				if data[i] == '"' {
 					return luaDoubleQuoted, i, end, true
 				}
@@ -134,8 +142,9 @@ func matchLuaLongBracket(data []byte, pos int, bracket byte) (int, bool) {
 	return 0, false
 }
 
-// matchLuaShortString matches a quoted Lua string that has no raw newline, where a backslash escapes any byte but a newline, returning where it ends
-func matchLuaShortString(data []byte, pos int) (int, bool) {
+// matchLuaShortString matches a quoted Lua string that has no raw newline, where a backslash escapes any byte but a newline, returning where it ends.
+// When cut is set, data stops short of the real end, and a string still open there is taken to end with the data
+func matchLuaShortString(data []byte, pos int, cut bool) (int, bool) {
 	quote := data[pos]
 	for i := pos + 1; i < len(data); i++ {
 		switch data[i] {
@@ -144,11 +153,18 @@ func matchLuaShortString(data []byte, pos int) (int, bool) {
 		case '\n':
 			return 0, false
 		case '\\':
+			if i+1 >= len(data) && cut {
+				return len(data), true
+			}
 			if i+1 >= len(data) || data[i+1] == '\n' {
 				return 0, false
 			}
 			i++
 		}
+	}
+
+	if cut {
+		return len(data), true
 	}
 
 	return 0, false
