@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 // luaCases are Lua block bodies with where lua-nginx-module ends them, checked against nginx 1.24 with the Ubuntu lua module:
@@ -122,5 +123,63 @@ func TestLuaBlockManyLongStringsParseQuickly(t *testing.T) {
 	unclosed := "x = [==[" + strings.Repeat("a", luaBlockWindow*4)
 	if _, err := Parse([]byte("content_by_lua_block {"+unclosed+"}\n"), "test.conf"); err == nil {
 		t.Fatal("expected a long string with no closer inside the window to be refused")
+	}
+}
+
+func TestLuaBlockUnclosedShortStringsParseQuickly(t *testing.T) {
+	patterns := map[string]string{
+		"double quoted": `"` + `\"`,
+		"single quoted": `'` + `\'`,
+	}
+
+	for name, pattern := range patterns {
+		for _, size := range []int{1 << 20, 16 << 20} {
+			t.Run(fmt.Sprintf("%s %d bytes", name, size), func(t *testing.T) {
+				body := pattern[:1] + strings.Repeat(pattern[1:], size/2)
+				started := time.Now()
+				_, err := Parse([]byte("content_by_lua_block { "+body), "test.conf")
+				if elapsed := time.Since(started); elapsed > 5*time.Second {
+					t.Errorf("expected an unclosed string of %d bytes to be refused quickly, took %s", size, elapsed)
+				}
+				if err == nil || !strings.Contains(err.Error(), "longer than") {
+					t.Errorf("expected an unclosed string of %d bytes to be refused as too long, got %v", size, err)
+				}
+			})
+		}
+	}
+}
+
+// TestLuaBlockRefusesAQuoteStillOpenAtTheWindowEnd checks that a quote still open 2048 bytes after the search started is refused.
+// lua-nginx-module accepts these bodies, since the quote is not closed before the newline and it skips the quote and counts the braces,
+// but the parser cannot tell an unclosed quote from a long string within the window, so it refuses the stretch
+func TestLuaBlockRefusesAQuoteStillOpenAtTheWindowEnd(t *testing.T) {
+	cases := map[string]string{
+		"braces then a newline":             `"` + strings.Repeat("{", luaBlockWindow*2) + "\n" + strings.Repeat("}", luaBlockWindow*2),
+		"newline just past the window":      `"` + strings.Repeat("{", luaBlockWindow) + "\n" + strings.Repeat("}", luaBlockWindow),
+		"backslash as the last window byte": `"` + strings.Repeat("{", luaBlockWindow-1) + "\\\n" + strings.Repeat("}", luaBlockWindow-1),
+	}
+
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Parse([]byte("content_by_lua_block {"+body+"}\n"), "test.conf")
+			if err == nil || !strings.Contains(err.Error(), "longer than") {
+				t.Errorf("expected a quote still open at the end of the window to be refused as too long, got %v", err)
+			}
+		})
+	}
+
+	inside := `"` + strings.Repeat("{", luaBlockWindow-1) + "\n" + strings.Repeat("}", luaBlockWindow-1)
+	if _, err := Parse([]byte("content_by_lua_block {"+inside+"}\n"), "test.conf"); err != nil {
+		t.Errorf("expected a quote left open by a newline as the last window byte to be skipped as nginx does: %v", err)
+	}
+}
+
+func TestLuaBlockRefusesALongBracketPastTheReadBuffer(t *testing.T) {
+	code := strings.Repeat("x", luaBlockWindow*2)
+	for _, long := range []string{"[[a]]", "--[==[a]==]"} {
+		_, err := Parse([]byte("content_by_lua_block { "+code+long+" }\n"), "test.conf")
+		if err == nil || !strings.Contains(err.Error(), "longer than") {
+			t.Errorf("expected %q after a stretch longer than the read buffer to be refused, got %v", long, err)
+		}
 	}
 }

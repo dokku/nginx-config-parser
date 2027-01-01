@@ -25,7 +25,9 @@ Each `Statement` keeps its tokens both as written (`Token.Raw`, including quotes
 
 - Input that nginx rejects while reading a file, such as an empty statement, a stray `}` or an unterminated quote, returns an error.
 - `include` patterns are matched the way glob(3) matches them. Patterns using `[` or a backslash are refused, since Go's `filepath.Match` reads them differently.
-- A Lua block body with a single string, comment or stretch of code longer than 2048 bytes is refused, since lua-nginx-module only sees part of such a body at a time.
+- A Lua block body with a single string, comment or stretch of code longer than 2048 bytes is refused, since lua-nginx-module only sees part of such a body at a time. This includes a quote left open for more than 2048 bytes on one line, such as a string continued with a backslash at the end of the line, which nginx accepts by skipping the unclosed quote and reading the braces after it.
+- Blocks nested more than 128 levels deep in one file (`DefaultMaxDepth`) return an error naming the file and line where the limit was crossed, before the parser reads into them. nginx has no such limit, but the parser's stack and memory grow with the depth. Lua blocks count like any other block. `ParseWithOptions` and `ParseFileWithOptions` take a `ParseOptions` whose `MaxDepth` sets another limit; zero or less means the default. The limit is per file, so includes are not counted.
+- Statements returned by the parser nest no deeper than the limit, so code that walks them recursively is bounded by it. Statements built or changed by hand have no such bound, and code walking them must bound itself.
 - `IsValueBlock` reports the core blocks, such as `map` and `types`, whose entries nginx reads as values instead of directives.
 
 ## Testing
