@@ -82,28 +82,59 @@ func IsLuaBlockDirective(name string) bool {
 	return strings.HasSuffix(name, "_by_lua_block")
 }
 
-// ParseFile reads and parses one nginx config file, without following includes
+// DefaultMaxDepth is how deep blocks may nest in one file when ParseOptions.MaxDepth is not set.
+// nginx has no limit, but real configs rarely nest more than a few levels, and the parser's stack and memory grow with the depth
+const DefaultMaxDepth = 128
+
+// ParseOptions changes how Parse reads a file
+type ParseOptions struct {
+	// MaxDepth is how deep blocks may nest, counting the outermost block as depth 1 and Lua blocks like any other block.
+	// A block nested deeper returns an error before the parser reads into it. Zero or less means DefaultMaxDepth
+	MaxDepth int
+}
+
+// maxDepth returns the nesting limit the options set
+func (o ParseOptions) maxDepth() int {
+	if o.MaxDepth <= 0 {
+		return DefaultMaxDepth
+	}
+	return o.MaxDepth
+}
+
+// ParseFile reads and parses one nginx config file, without following includes, with the default options
 func ParseFile(path string) ([]*Statement, error) {
+	return ParseFileWithOptions(path, ParseOptions{})
+}
+
+// ParseFileWithOptions reads and parses one nginx config file, without following includes
+func ParseFileWithOptions(path string, options ParseOptions) ([]*Statement, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
 	}
 
-	return Parse(data, path)
+	return ParseWithOptions(data, path, options)
 }
 
-// Parse parses one nginx config file the way nginx does, without following includes.
+// Parse parses one nginx config file the way nginx does, without following includes, with the default options.
 // Tokens are read as nginx's ngx_conf_read_token reads them, and the bodies of Lua block directives
 // are skipped the way lua-nginx-module's lexer skips them, so the statements match the ones nginx builds.
-// Input that nginx rejects while reading the file returns an error
+// Input that nginx rejects while reading the file returns an error, and so do blocks nested deeper than DefaultMaxDepth
 func Parse(data []byte, file string) ([]*Statement, error) {
+	return ParseWithOptions(data, file, ParseOptions{})
+}
+
+// ParseWithOptions parses one nginx config file as Parse does, with the given options.
+// The statements it returns nest at most options.MaxDepth blocks deep, so code walking them recursively is bounded by it.
+// Statements built or changed by hand have no such bound
+func ParseWithOptions(data []byte, file string, options ParseOptions) ([]*Statement, error) {
 	if index := bytes.IndexByte(data, 0); index >= 0 {
 		line := 1 + bytes.Count(data[:index], []byte("\n"))
 		return nil, fmt.Errorf("%s:%d: config contains a NUL byte, which nginx's file calls would read as the end of a path", file, line)
 	}
 
-	parser := &parser{data: data, file: file, line: 1}
-	statements, err := parser.parseBlock(false)
+	parser := &parser{data: data, file: file, line: 1, maxDepth: options.maxDepth()}
+	statements, err := parser.parseBlock(0)
 	if err != nil {
 		return nil, fmt.Errorf("%s:%d: %w", file, parser.line, err)
 	}
@@ -113,10 +144,11 @@ func Parse(data []byte, file string) ([]*Statement, error) {
 
 // parser holds the position while parsing one nginx config file
 type parser struct {
-	data []byte
-	file string
-	pos  int
-	line int
+	data     []byte
+	file     string
+	pos      int
+	line     int
+	maxDepth int
 }
 
 // tokenResult is how a run of ngx_conf_read_token ends
@@ -129,8 +161,10 @@ const (
 	fileDone
 )
 
-// parseBlock parses statements until the end of the block or file, as ngx_conf_parse does
-func (p *parser) parseBlock(inBlock bool) ([]*Statement, error) {
+// parseBlock parses statements until the end of the block or file, as ngx_conf_parse does.
+// depth is how many blocks enclose the statements, with 0 for the top of the file
+func (p *parser) parseBlock(depth int) ([]*Statement, error) {
+	inBlock := depth > 0
 	statements := []*Statement{}
 	for {
 		tokens, line, result, err := p.readToken()
@@ -153,6 +187,10 @@ func (p *parser) parseBlock(inBlock bool) ([]*Statement, error) {
 
 		statement := &Statement{File: p.file, Line: line, Tokens: tokens}
 		if result == blockStart {
+			if depth >= p.maxDepth {
+				return nil, fmt.Errorf("blocks nested more than %d deep", p.maxDepth)
+			}
+
 			statement.IsBlock = true
 			if IsLuaBlockDirective(statement.Name()) {
 				statement.IsLuaBlock = true
@@ -160,7 +198,7 @@ func (p *parser) parseBlock(inBlock bool) ([]*Statement, error) {
 					return nil, err
 				}
 			} else {
-				block, err := p.parseBlock(true)
+				block, err := p.parseBlock(depth + 1)
 				if err != nil {
 					return nil, err
 				}
