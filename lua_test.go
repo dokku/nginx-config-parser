@@ -149,12 +149,28 @@ func TestLuaBlockUnclosedShortStringsParseQuickly(t *testing.T) {
 	}
 }
 
-func TestLuaBlockDoesNotCountBracesInAStringPastTheReadBuffer(t *testing.T) {
-	braces := luaBlockWindow * 2
-	body := `"` + strings.Repeat("{", braces) + "\n" + strings.Repeat("}", braces)
-	_, err := Parse([]byte("content_by_lua_block {"+body+"}\n"), "test.conf")
-	if err == nil || !strings.Contains(err.Error(), "longer than") {
-		t.Errorf("expected a string still open past the read buffer to be refused as too long, got %v", err)
+// TestLuaBlockRefusesAQuoteStillOpenAtTheWindowEnd checks that a quote still open 2048 bytes after the search started is refused.
+// lua-nginx-module accepts these bodies, since the quote is not closed before the newline and it skips the quote and counts the braces,
+// but the parser cannot tell an unclosed quote from a long string within the window, so it refuses the stretch
+func TestLuaBlockRefusesAQuoteStillOpenAtTheWindowEnd(t *testing.T) {
+	cases := map[string]string{
+		"braces then a newline":             `"` + strings.Repeat("{", luaBlockWindow*2) + "\n" + strings.Repeat("}", luaBlockWindow*2),
+		"newline just past the window":      `"` + strings.Repeat("{", luaBlockWindow) + "\n" + strings.Repeat("}", luaBlockWindow),
+		"backslash as the last window byte": `"` + strings.Repeat("{", luaBlockWindow-1) + "\\\n" + strings.Repeat("}", luaBlockWindow-1),
+	}
+
+	for name, body := range cases {
+		t.Run(name, func(t *testing.T) {
+			_, err := Parse([]byte("content_by_lua_block {"+body+"}\n"), "test.conf")
+			if err == nil || !strings.Contains(err.Error(), "longer than") {
+				t.Errorf("expected a quote still open at the end of the window to be refused as too long, got %v", err)
+			}
+		})
+	}
+
+	inside := `"` + strings.Repeat("{", luaBlockWindow-1) + "\n" + strings.Repeat("}", luaBlockWindow-1)
+	if _, err := Parse([]byte("content_by_lua_block {"+inside+"}\n"), "test.conf"); err != nil {
+		t.Errorf("expected a quote left open by a newline as the last window byte to be skipped as nginx does: %v", err)
 	}
 }
 

@@ -80,8 +80,10 @@ func (p *parser) skipLuaBlock() error {
 
 // nextLuaToken finds the leftmost match of lua-nginx-module's lexer patterns at or after pos and before limit, returning the pattern and where the match starts and ends.
 // The patterns, in order, are { } \[=*\[ --\[=*\[ \]=*\] --[^\n]* "(?:\\[^\n]|[^"\n\\])*" '(?:\\[^\n]|[^'\n\\])*'
-// A line comment or short string still open at a limit before the end of data is taken to end at the limit,
-// so the caller refuses it as too long rather than scanning on and counting the braces inside it
+// A line comment or short string still open at a limit before the end of data is taken to end at the limit, so the caller refuses it as too long.
+// For a short string this is stricter than lua-nginx-module: a quote not closed before the next newline does not match there,
+// so the module skips it and counts any braces after it, wherever the buffer ends. Whether the string closes or fails cannot be
+// told within the window, so the parser refuses the stretch instead of scanning past the window to find out
 func nextLuaToken(data []byte, pos int, limit int) (luaToken, int, int, bool) {
 	cut := limit < len(data)
 	data = data[:limit]
@@ -143,7 +145,8 @@ func matchLuaLongBracket(data []byte, pos int, bracket byte) (int, bool) {
 }
 
 // matchLuaShortString matches a quoted Lua string that has no raw newline, where a backslash escapes any byte but a newline, returning where it ends.
-// When cut is set, data stops short of the real end, and a string still open there is taken to end with the data
+// When cut is set, data stops short of the real end, and a string still open there is taken to end with the data,
+// which refuses it as too long even when lua-nginx-module would go on to find it unclosed and skip the quote
 func matchLuaShortString(data []byte, pos int, cut bool) (int, bool) {
 	quote := data[pos]
 	for i := pos + 1; i < len(data); i++ {
