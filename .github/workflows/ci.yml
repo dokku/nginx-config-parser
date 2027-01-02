@@ -26,6 +26,8 @@ jobs:
         run: go test -count=1 ./...
       - name: fuzz
         run: go test -run '^$' -fuzz FuzzParse -fuzztime 60s ./
+      - name: fuzz read buffer
+        run: go test -run '^$' -fuzz FuzzReadBuffer -fuzztime 60s ./
 
   differential:
     name: differential (${{ matrix.name }})

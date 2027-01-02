@@ -95,7 +95,11 @@ func TestParseDeeplyNestedInputUsesBoundedMemory(t *testing.T) {
 	justPastAllocs := testing.AllocsPerRun(5, func() {
 		_, _ = Parse(justPast, "test.conf")
 	})
-	if deepAllocs > justPastAllocs {
+	tolerance := 0.0
+	if raceEnabled {
+		tolerance = 8
+	}
+	if deepAllocs > justPastAllocs+tolerance {
 		t.Errorf("expected refusing %d bytes of nesting to make no more allocations than refusing %d bytes, got %.0f and %.0f allocations", len(deep), len(justPast), deepAllocs, justPastAllocs)
 	}
 

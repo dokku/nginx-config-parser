@@ -101,7 +101,17 @@ type ParseOptions struct {
 	// error wrapping ErrTooManyTokens as soon as a statement's tokens pass it, so memory stays bounded however long the
 	// statement is. Statements inside a block are counted on their own. Zero or less means no limit
 	MaxStatementTokens int
+
+	// ReadBufferSize, when above zero, makes the parser read the file through a simulated read buffer of this many bytes,
+	// refilled where nginx and lua-nginx-module refill theirs, so it accepts and refuses exactly what an nginx built with
+	// that buffer does, buffer boundaries included, and returns the errors nginx reports for them. nginx's buffer is
+	// NginxReadBufferSize bytes. Zero or less keeps the default lexer, which refuses any parameter, comment or Lua block
+	// step whose outcome could depend on where the buffer is refilled
+	ReadBufferSize int
 }
+
+// NginxReadBufferSize is the size of the buffer nginx reads config files through, NGX_CONF_BUFFER in src/core/ngx_conf_file.c
+const NginxReadBufferSize = 4096
 
 // ErrTooManyTokens is wrapped by the error Parse returns when a statement holds more tokens than
 // ParseOptions.MaxStatementTokens
@@ -152,6 +162,9 @@ func ParseWithOptions(data []byte, file string, options ParseOptions) ([]*Statem
 	}
 
 	parser := &parser{data: data, file: file, line: 1, maxDepth: options.maxDepth(), maxStatements: options.MaxStatements, maxTokens: options.MaxStatementTokens}
+	if options.ReadBufferSize > 0 {
+		parser.bufSize = options.ReadBufferSize
+	}
 	statements, err := parser.parseBlock(0)
 	if err != nil {
 		return nil, fmt.Errorf("%s:%d: %w", file, parser.line, err)
@@ -177,6 +190,11 @@ type parser struct {
 
 	// shortStrings remembers the short string scans in Lua blocks that found no closing quote
 	shortStrings shortStringFails
+
+	// bufSize is the size of the simulated read buffer, or zero for the default lexer, and bufLast is where the data
+	// the buffer holds ends, which is how far nginx has read the file
+	bufSize int
+	bufLast int
 }
 
 // tokenResult is how a run of ngx_conf_read_token ends
@@ -227,7 +245,11 @@ func (p *parser) parseBlock(depth int) ([]*Statement, error) {
 			statement.IsBlock = true
 			if IsLuaBlockDirective(statement.Name()) {
 				statement.IsLuaBlock = true
-				if err := p.skipLuaBlock(); err != nil {
+				skip := p.skipLuaBlock
+				if p.bufSize > 0 {
+					skip = p.skipLuaBlockExact
+				}
+				if err := skip(); err != nil {
 					return nil, err
 				}
 			} else {
@@ -248,12 +270,14 @@ func isSpace(ch byte) bool {
 	return ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n'
 }
 
-// readToken reads the tokens of one statement, following ngx_conf_read_token byte for byte, and returns the line its first token starts on
-// maxTokenLength is the longest parameter or comment the parser accepts. nginx reads a config in
-// 4096-byte buffers and refuses a parameter that does not fit once its buffer is refilled, which happens
-// when less than half the buffer remains, so anything longer than half the buffer is refused.
+// maxTokenLength is the longest parameter or comment the default lexer accepts. nginx reads a config in
+// 4096-byte buffers and refuses a parameter that does not fit once its buffer is refilled, and lua-nginx-module
+// refills the buffer when less than half remains, so the default lexer refuses anything longer than half the buffer.
 const maxTokenLength = 2048
 
+// readToken reads the tokens of one statement, following ngx_conf_read_token byte for byte, and returns the line its first token starts on.
+// With a read buffer size set, it also refills the simulated buffer where nginx refills its own, and refuses a parameter
+// or comment still unfinished when the buffer is full, as nginx does
 func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 	tokens := []Token{}
 	line := p.line
@@ -266,7 +290,20 @@ func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 	dQuoted := false
 	start := p.pos
 
+	// bufStart and bufStartLine are nginx's start and start_line: where the unfinished part of the statement that
+	// nginx keeps in its buffer starts, which skips the opening quote of a quoted token, and the line it is on
+	bufStart := p.pos
+	bufStartLine := p.line
+
 	for {
+		if p.bufSize > 0 && p.pos >= p.bufLast && p.bufLast < len(p.data) {
+			if p.pos-bufStart == p.bufSize {
+				p.line = bufStartLine
+				return nil, 0, 0, tooLongParameter(p.data[bufStart:min(len(p.data), bufStart+10)], dQuoted, sQuoted)
+			}
+			p.bufLast = min(len(p.data), bufStart+p.bufSize)
+		}
+
 		if p.pos >= len(p.data) {
 			if len(tokens) > 0 || !lastSpace {
 				return nil, 0, 0, errors.New(`unexpected end of file, expecting ";" or "}"`)
@@ -277,7 +314,7 @@ func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 		ch := p.data[p.pos]
 		p.pos++
 
-		if (!lastSpace || sharpComment) && p.pos-start > maxTokenLength {
+		if p.bufSize == 0 && (!lastSpace || sharpComment) && p.pos-start > maxTokenLength {
 			return nil, 0, 0, fmt.Errorf("parameter or comment longer than %d bytes, which nginx may refuse depending on where its read buffer is refilled", maxTokenLength)
 		}
 
@@ -322,6 +359,11 @@ func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 
 		if lastSpace {
 			start = p.pos - 1
+			bufStart = start
+			bufStartLine = p.line
+			if ch == '"' || ch == '\'' {
+				bufStart++
+			}
 
 			if isSpace(ch) {
 				continue
@@ -429,6 +471,18 @@ func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 			return tokens, line, blockStart, nil
 		}
 	}
+}
+
+// tooLongParameter returns the error nginx reports for a parameter or comment still unfinished when its read buffer is full,
+// given the first bytes of it
+func tooLongParameter(started []byte, dQuoted bool, sQuoted bool) error {
+	if dQuoted {
+		return errors.New(`too long parameter, probably missing terminating """ character`)
+	}
+	if sQuoted {
+		return errors.New(`too long parameter, probably missing terminating "'" character`)
+	}
+	return fmt.Errorf(`too long parameter "%s..." started`, started)
 }
 
 // unescapeToken removes the escapes nginx removes from a token
