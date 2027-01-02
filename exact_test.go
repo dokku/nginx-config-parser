@@ -47,11 +47,53 @@ func checkAgainstReference(t *testing.T, data []byte, size int) {
 	}
 }
 
+// stringRefillPieces are the fragments of random Lua bodies for small buffers, made to leave a string open at the end of
+// one buffer with a quote escaped inside it, and to close it after the refill
+var stringRefillPieces = []string{"'", "\\'", "{", "}", "x", "xxxx", "\n", " "}
+
 func TestReadBufferMatchesTheReference(t *testing.T) {
 	random := rand.New(rand.NewSource(3))
 	for i := 0; i < 20000; i++ {
 		size := []int{2, 3, 7, 8, 16, 31, 64, 100, NginxReadBufferSize}[random.Intn(9)]
 		checkAgainstReference(t, []byte(randomExactConfig(random, size)), size)
+	}
+
+	for i := 0; i < 100000; i++ {
+		size := 4 + random.Intn(40)
+		var config strings.Builder
+		config.WriteString("l_by_lua_block {")
+		for j := 0; j < 4+random.Intn(60); j++ {
+			config.WriteString(stringRefillPieces[random.Intn(len(stringRefillPieces))])
+		}
+		config.WriteString("\n}\n")
+		checkAgainstReference(t, []byte(config.String()), size)
+	}
+}
+
+// TestReadBufferRescansStringsAfterARefill checks strings left open at the end of one buffer with an escaped quote in
+// them, which close once the buffer is refilled. A scan that ran out of data only holds until the buffer end moves, so
+// the escaped quote must be scanned again as the start of a string after the refill
+func TestReadBufferRescansStringsAfterARefill(t *testing.T) {
+	cases := []struct {
+		size   int
+		config string
+		want   string
+	}{
+		{37, "l_by_lua_block {x'xxxx\nxxxx'{xxxx\\' {''}\n}\n", ""},
+		{33, "l_by_lua_block {x\\'{\\'}xxxx}}xxxx  \\'{}{' \n}\n", "test.conf:1: unexpected end of file, expecting terminating characters for lua code block"},
+		{16, "l_by_lua_block {'{\n\nx{'x {}\\' a}}'\n}\n", "test.conf:3: unexpected end of file, expecting terminating characters for lua code block"},
+	}
+
+	for _, tc := range cases {
+		_, err := ParseWithOptions([]byte(tc.config), "test.conf", ParseOptions{ReadBufferSize: tc.size})
+		got := ""
+		if err != nil {
+			got = err.Error()
+		}
+		if got != tc.want {
+			t.Errorf("buffer of %d bytes, config %q: got %q, want %q", tc.size, tc.config, got, tc.want)
+		}
+		checkAgainstReference(t, []byte(tc.config), tc.size)
 	}
 }
 
@@ -175,6 +217,10 @@ func readBufferWorstCases() map[string]string {
 }
 
 func TestReadBufferStaysLinear(t *testing.T) {
+	limit := 5 * time.Second
+	if raceEnabled {
+		limit = 60 * time.Second
+	}
 	for name, config := range readBufferWorstCases() {
 		t.Run(name, func(t *testing.T) {
 			data := []byte(config)
@@ -182,7 +228,7 @@ func TestReadBufferStaysLinear(t *testing.T) {
 			_, err := ParseWithOptions(data, "test.conf", ParseOptions{ReadBufferSize: NginxReadBufferSize})
 			elapsed := time.Since(started)
 			t.Logf("%d bytes in %s, %v", len(data), elapsed, err)
-			if elapsed > 5*time.Second {
+			if elapsed > limit {
 				t.Errorf("expected %d bytes to be read quickly, took %s", len(data), elapsed)
 			}
 		})
@@ -197,6 +243,7 @@ func FuzzReadBuffer(f *testing.F) {
 	f.Add([]byte("http { server { content_by_lua_block { ngx.say('}') } } }\n"), uint16(0))
 	f.Add([]byte("l_by_lua_block {\"aaaaaaaaaaaaaaaa\"}\n}\n"), uint16(16))
 	f.Add([]byte("a \"xxxxxxxx\" b;\n# comment\n"), uint16(8))
+	f.Add([]byte("l_by_lua_block {x'xxxx\nxxxx'{xxxx\\' {''}\n}\n"), uint16(37))
 	f.Fuzz(func(t *testing.T, data []byte, sizeSeed uint16) {
 		size := NginxReadBufferSize
 		if sizeSeed%4 != 0 {
