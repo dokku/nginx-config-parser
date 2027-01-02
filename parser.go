@@ -96,7 +96,16 @@ type ParseOptions struct {
 	// included. Parsing stops with an error wrapping ErrTooManyStatements at the first statement past it, without
 	// reading the rest of the file. Zero or less means no limit
 	MaxStatements int
+
+	// MaxStatementTokens is how many tokens one statement may hold, its directive name included. Parsing stops with an
+	// error wrapping ErrTooManyTokens as soon as a statement's tokens pass it, so memory stays bounded however long the
+	// statement is. Statements inside a block are counted on their own. Zero or less means no limit
+	MaxStatementTokens int
 }
+
+// ErrTooManyTokens is wrapped by the error Parse returns when a statement holds more tokens than
+// ParseOptions.MaxStatementTokens
+var ErrTooManyTokens = errors.New("too many tokens in one statement")
 
 // ErrTooManyStatements is wrapped by the error Parse returns when a file holds more statements than
 // ParseOptions.MaxStatements
@@ -142,7 +151,7 @@ func ParseWithOptions(data []byte, file string, options ParseOptions) ([]*Statem
 		return nil, fmt.Errorf("%s:%d: config contains a NUL byte, which nginx's file calls would read as the end of a path", file, line)
 	}
 
-	parser := &parser{data: data, file: file, line: 1, maxDepth: options.maxDepth(), maxStatements: options.MaxStatements}
+	parser := &parser{data: data, file: file, line: 1, maxDepth: options.maxDepth(), maxStatements: options.MaxStatements, maxTokens: options.MaxStatementTokens}
 	statements, err := parser.parseBlock(0)
 	if err != nil {
 		return nil, fmt.Errorf("%s:%d: %w", file, parser.line, err)
@@ -162,6 +171,9 @@ type parser struct {
 	// maxStatements is how many statements the file may hold, or zero or less for no limit, and statements counts them
 	maxStatements int
 	statements    int
+
+	// maxTokens is how many tokens one statement may hold, or zero or less for no limit
+	maxTokens int
 
 	// shortStrings remembers the short string scans in Lua blocks that found no closing quote
 	shortStrings shortStringFails
@@ -403,6 +415,9 @@ func (p *parser) readToken() ([]Token, int, tokenResult, error) {
 		if needSpace {
 			raw = p.data[start:p.pos]
 			value = p.data[start+1 : p.pos-1]
+		}
+		if p.maxTokens > 0 && len(tokens) >= p.maxTokens {
+			return nil, 0, 0, fmt.Errorf("%w: more than %d", ErrTooManyTokens, p.maxTokens)
 		}
 		tokens = append(tokens, Token{Raw: string(raw), Value: unescapeToken(value)})
 
