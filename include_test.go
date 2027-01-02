@@ -7,7 +7,6 @@ import (
 	"reflect"
 	"sort"
 	"strings"
-	"syscall"
 	"testing"
 	"testing/fstest"
 )
@@ -141,9 +140,7 @@ func TestIncludeFilesFSMatchesTheOSGlob(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if err := syscall.Mkfifo(filepath.Join(root, "conf.d/pipe.conf"), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	makeFIFO(t, filepath.Join(root, "conf.d/pipe.conf"))
 
 	values := []string{
 		"conf.d/*.conf", "conf.d/.*.conf", "conf.d/a*/x.conf", "conf.d/*", "*/x.conf", ".*/x.conf", "linkdir/*.conf",

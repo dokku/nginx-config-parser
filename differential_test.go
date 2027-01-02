@@ -2,6 +2,7 @@ package nginxconfig
 
 import (
 	"errors"
+	"fmt"
 	"math/rand"
 	"os"
 	"os/exec"
@@ -104,25 +105,26 @@ func soupPrefix(dir string) string {
 const soupSuffix = "\ncharset_types a;\nprobe_after_soup;\n}\n"
 
 // predictSoup reads a soup config the way nginx handles it statement by statement, and returns which error nginx should report first and on which line:
-// "syntax" for an error reading tokens, "directive" for a directive nginx refuses, and "probe" when every soup statement is accepted
-func predictSoup(config string) (string, int) {
-	p := &parser{data: []byte(config), file: "test.conf", line: 1}
+// "syntax" for an error reading tokens, "directive" for a directive nginx refuses, and "probe" when every soup statement is accepted.
+// bufSize is the read buffer size to simulate, or zero for the default lexer, and the message is the one the parser gives for a syntax error
+func predictSoup(config string, bufSize int) (string, int, string) {
+	p := &parser{data: []byte(config), file: "test.conf", line: 1, bufSize: bufSize}
 	stack := []string{}
 	for {
 		tokens, _, result, err := p.readToken()
 		if err != nil {
-			return "syntax", p.line
+			return "syntax", p.line, err.Error()
 		}
 
 		switch result {
 		case fileDone:
 			if len(stack) > 0 {
-				return "syntax", p.line
+				return "syntax", p.line, `unexpected end of file, expecting "}"`
 			}
-			return "none", 0
+			return "none", 0, ""
 		case blockDone:
 			if len(stack) == 0 {
-				return "syntax", p.line
+				return "syntax", p.line, `unexpected "}"`
 			}
 			stack = stack[:len(stack)-1]
 			continue
@@ -140,9 +142,9 @@ func predictSoup(config string) (string, int) {
 			stack = append(stack, name)
 		case context == "http" && name == "charset_types" && result == statementDone && len(tokens) > 1:
 		case context == "http" && name == "probe_after_soup":
-			return "probe", p.line
+			return "probe", p.line, ""
 		default:
-			return "directive", p.line
+			return "directive", p.line, ""
 		}
 	}
 }
@@ -174,7 +176,7 @@ func TestDifferentialTokens(t *testing.T) {
 	for i := 0; i < differentialCases(); i++ {
 		soup := randomSoup(random)
 		config := soupPrefix(dir) + soup + soupSuffix
-		wantKind, wantLine := predictSoup(config)
+		wantKind, wantLine, _ := predictSoup(config, 0)
 		message, line := runNginxTest(t, nginx, dir, config)
 		gotKind := classifyNginx(message)
 
@@ -239,4 +241,210 @@ func TestDifferentialLuaBlocks(t *testing.T) {
 			t.Errorf("case %d: predicted %s, nginx reported %q for body %q", i, want, message, body)
 		}
 	}
+}
+
+// readBufferRun returns a run of one byte for a read buffer case, as long as a multiple of half of nginx's read buffer,
+// give or take a few bytes, or short
+func readBufferRun(random *rand.Rand, runs string) string {
+	length := random.Intn(8)
+	if random.Intn(2) == 0 {
+		length = max(0, (1+random.Intn(3))*NginxReadBufferSize/2+random.Intn(13)-6)
+	}
+	return strings.Repeat(string(runs[random.Intn(len(runs))]), length)
+}
+
+// readBufferPadding returns comment lines and blank space that move what follows to a random place in nginx's read buffer
+func readBufferPadding(random *rand.Rand) string {
+	var padding strings.Builder
+	for i := 0; i < random.Intn(4); i++ {
+		padding.WriteString("# " + strings.Repeat("p", random.Intn(NginxReadBufferSize)) + "\n")
+	}
+	padding.WriteString(strings.Repeat(" ", random.Intn(NginxReadBufferSize/2)))
+	return padding.String()
+}
+
+// readBufferTokenCase returns a soup config with parameters, quoted parameters and comments that end near a buffer boundary
+func readBufferTokenCase(random *rand.Rand, dir string) string {
+	var soup strings.Builder
+	soup.WriteString(readBufferPadding(random))
+	for i := 0; i < 1+random.Intn(3); i++ {
+		soup.WriteString("charset_types ")
+		for j := 0; j < 1+random.Intn(3); j++ {
+			run := readBufferRun(random, "x")
+			switch random.Intn(5) {
+			case 0:
+				soup.WriteString("\"" + run + "\"")
+			case 1:
+				soup.WriteString("'" + run + "'")
+			case 2:
+				soup.WriteString("#" + run + "\n")
+			default:
+				soup.WriteString(run)
+			}
+			soup.WriteString([]string{" ", "\n", "\r\n", "\t", ""}[random.Intn(5)])
+		}
+		soup.WriteString([]string{";", " a;", "\n;", ";\n"}[random.Intn(4)])
+	}
+	return soupPrefix(dir) + soup.String() + soupSuffix
+}
+
+// readBufferLuaCase returns a config with a Lua block whose strings, comments, long brackets and stretches of code
+// reach past half of nginx's read buffer, placed at a random point in the buffer
+func readBufferLuaCase(random *rand.Rand, dir string, module string) string {
+	var body strings.Builder
+	for i := 0; i < 1+random.Intn(12); i++ {
+		switch random.Intn(8) {
+		case 0:
+			body.WriteString("\"" + readBufferRun(random, "x{}'\n") + []string{"\"", "", "\\\n"}[random.Intn(3)])
+		case 1:
+			body.WriteString("'" + readBufferRun(random, "x{}\"\n") + []string{"'", ""}[random.Intn(2)])
+		case 2:
+			body.WriteString([]string{"[[", "[=[", "--[[", "--[==["}[random.Intn(4)] + readBufferRun(random, "x{}\n") + []string{"]]", "]=]", "]==]", ""}[random.Intn(4)])
+		case 3:
+			body.WriteString("--" + readBufferRun(random, "x{}\"") + []string{"\n", "\r\n", ""}[random.Intn(3)])
+		case 4:
+			body.WriteString(readBufferRun(random, "x\n "))
+		case 5:
+			body.WriteString("\r\n")
+		default:
+			body.WriteString(luaPieces[random.Intn(len(luaPieces))])
+		}
+	}
+	return fmt.Sprintf("include %s;\npid %s;\nevents {}\nhttp {\nserver {\nlisten 127.0.0.1:61999;\nlocation / {\n%scontent_by_lua_block {%s}\nlimit_except GET { deny all; }\nprobe_after_body;\n}\n}\n}\n",
+		module, filepath.Join(dir, "nginx.pid"), readBufferPadding(random), body.String())
+}
+
+// predictLuaConfig reads a config from readBufferLuaCase in the read buffer mode the way nginx handles it statement by
+// statement, and returns which error nginx should report first, on which line, and the parser's message for a syntax error.
+// nginx names the line a statement ends on, and refuses an empty Lua block as having no runnable Lua code
+func predictLuaConfig(config string) (string, int, string) {
+	p := &parser{data: []byte(config), file: "test.conf", line: 1, maxDepth: 1 << 30, bufSize: NginxReadBufferSize}
+	stack := []string{}
+	seen := map[string]bool{}
+	for {
+		tokens, _, result, err := p.readToken()
+		if err != nil {
+			return "syntax", p.line, err.Error()
+		}
+
+		switch result {
+		case fileDone:
+			if len(stack) > 0 {
+				return "syntax", p.line, `unexpected end of file, expecting "}"`
+			}
+			return "none", 0, ""
+		case blockDone:
+			if len(stack) == 0 {
+				return "syntax", p.line, `unexpected "}"`
+			}
+			stack = stack[:len(stack)-1]
+			continue
+		}
+
+		name := tokens[0].Value
+		if name == "probe_after_body" {
+			return "probe", p.line, ""
+		}
+
+		context := ""
+		if len(stack) > 0 {
+			context = stack[len(stack)-1]
+		}
+		args := []string{}
+		for _, token := range tokens[1:] {
+			args = append(args, token.Value)
+		}
+		block := result == blockStart
+		allowed := false
+		switch context + " " + name {
+		case " include", " pid":
+			allowed = !block && len(args) == 1 && !seen[name]
+		case " events", " http", "http server":
+			allowed = block && len(args) == 0 && !seen[name]
+		case "server listen":
+			allowed = !block && len(args) == 1 && args[0] == "127.0.0.1:61999" && !seen[name]
+		case "server location":
+			allowed = block && len(args) == 1 && args[0] == "/" && !seen[name]
+		case "location content_by_lua_block":
+			allowed = block && len(args) == 0 && !seen[name]
+		case "location limit_except":
+			allowed = block && len(args) == 1 && args[0] == "GET" && !seen[name]
+		case "limit_except deny":
+			allowed = !block && len(args) == 1 && args[0] == "all"
+		}
+		if !allowed {
+			return "directive", p.line, ""
+		}
+		seen[name] = true
+
+		if !block {
+			continue
+		}
+		if IsLuaBlockDirective(name) {
+			bodyStart := p.pos
+			if err := p.skipLuaBlockExact(); err != nil {
+				return "syntax", p.line, err.Error()
+			}
+			if p.pos-bodyStart == 1 {
+				return "directive", p.line, ""
+			}
+			continue
+		}
+		stack = append(stack, name)
+	}
+}
+
+// compareReadBufferCase fails the test when nginx reports a different first error for a config than predicted
+func compareReadBufferCase(t *testing.T, i int, nginx string, dir string, config string, wantKind string, wantLine int, wantMessage string) {
+	t.Helper()
+	message, line := runNginxTest(t, nginx, dir, config)
+	gotKind := classifyNginx(message)
+	switch {
+	case message == `unknown directive "probe_after_body"`:
+		gotKind = "probe"
+	case strings.Contains(message, "no runnable Lua code"):
+		gotKind = "directive"
+	}
+	if gotKind != wantKind || line != wantLine || (wantKind == "syntax" && message != wantMessage) {
+		t.Errorf("case %d: predicted %s %q on line %d, nginx reported %q on line %d for config %q", i, wantKind, wantMessage, wantLine, message, line, config)
+		if failures := os.Getenv("NGINX_DIFFERENTIAL_FAILURES"); failures != "" {
+			_ = os.WriteFile(filepath.Join(failures, fmt.Sprintf("case-%d.conf", i)), []byte(config), 0644)
+		}
+	}
+}
+
+// TestDifferentialReadBuffer compares the read buffer mode with nginx on configs whose parameters, comments and Lua
+// blocks end near the places nginx refills its read buffer, comparing the line and, for errors reading the file, the message
+func TestDifferentialReadBuffer(t *testing.T) {
+	nginx := nginxBinary(t)
+	dir := t.TempDir()
+	module := os.Getenv("NGINX_LUA_MODULE")
+	if module != "" {
+		modules := os.Getenv("NGINX_MODULES_PATH")
+		if modules == "" {
+			modules = "/usr/lib/nginx/modules"
+		}
+		if err := os.Symlink(modules, filepath.Join(dir, "modules")); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	random := rand.New(rand.NewSource(4))
+	outcomes := map[string]int{}
+	for i := 0; i < differentialCases(); i++ {
+		config, kind, line, message := "", "", 0, ""
+		if module == "" || random.Intn(3) == 0 {
+			config = readBufferTokenCase(random, dir)
+			kind, line, message = predictSoup(config, NginxReadBufferSize)
+		} else {
+			config = readBufferLuaCase(random, dir, module)
+			kind, line, message = predictLuaConfig(config)
+		}
+		compareReadBufferCase(t, i, nginx, dir, config, kind, line, message)
+		outcomes[kind+" "+strings.SplitN(message, `"`, 2)[0]]++
+		if _, err := Parse([]byte(config), "test.conf"); kind == "probe" && err != nil {
+			outcomes["probe refused by the default lexer"]++
+		}
+	}
+	t.Logf("predicted outcomes: %v", outcomes)
 }

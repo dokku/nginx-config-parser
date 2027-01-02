@@ -81,7 +81,7 @@ func luaTokens(data []byte, rng *rand.Rand, base bool) string {
 		if base {
 			token, start, end, ok = baseNextLuaToken(data, pos, limit)
 		} else {
-			token, start, end, ok = nextLuaToken(data, pos, limit, &fails)
+			token, start, end, ok = nextLuaToken(data, pos, limit, limit < len(data), &fails)
 		}
 		if !ok {
 			tokens = append(tokens, fmt.Sprintf("none@%d:%d", pos, limit))

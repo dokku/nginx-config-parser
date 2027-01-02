@@ -32,7 +32,7 @@ func (p *parser) skipLuaBlock() error {
 	for {
 		searchStart := p.pos
 		limit := min(len(p.data), searchStart+luaBlockWindow+1)
-		token, matchStart, matchEnd, ok := nextLuaToken(p.data, p.pos, limit, &p.shortStrings)
+		token, matchStart, matchEnd, ok := nextLuaToken(p.data, p.pos, limit, limit < len(p.data), &p.shortStrings)
 		if !ok && limit < len(p.data) {
 			return fmt.Errorf("lua code block has a string, comment or stretch of code without braces longer than %d bytes, which cannot be checked", luaBlockWindow)
 		}
@@ -79,15 +79,15 @@ func (p *parser) skipLuaBlock() error {
 
 // nextLuaToken finds the leftmost match of lua-nginx-module's lexer patterns at or after pos and before limit, returning the pattern and where the match starts and ends.
 // The patterns, in order, are { } \[=*\[ --\[=*\[ \]=*\] --[^\n]* "(?:\\[^\n]|[^"\n\\])*" '(?:\\[^\n]|[^'\n\\])*'
-// A line comment or short string still open at a limit before the end of data is taken to end at the limit, so the caller refuses it as too long.
+// When cut is set, a line comment or short string still open at the limit is taken to end at the limit, so the caller refuses it as too long.
 // For a short string this is stricter than lua-nginx-module: a quote not closed before the next newline does not match there,
 // so the module skips it and counts any braces after it, wherever the buffer ends. Whether the string closes or fails cannot be
-// told within the window, so the parser refuses the stretch instead of scanning past the window to find out
+// told within the window, so the parser refuses the stretch instead of scanning past the window to find out.
+// When cut is not set, the bytes up to limit are matched as if they were all of the data, as lua-nginx-module matches what its buffer holds
 //
 // fails remembers where earlier short string scans failed, so an opening quote inside a stretch a failed scan of the
 // same quote already covered is not scanned again, which keeps a line full of escaped quotes from taking quadratic time
-func nextLuaToken(data []byte, pos int, limit int, fails *shortStringFails) (luaToken, int, int, bool) {
-	cut := limit < len(data)
+func nextLuaToken(data []byte, pos int, limit int, cut bool, fails *shortStringFails) (luaToken, int, int, bool) {
 	data = data[:limit]
 	for i := pos; i < len(data); i++ {
 		switch data[i] {
@@ -116,12 +116,12 @@ func nextLuaToken(data []byte, pos int, limit int, fails *shortStringFails) (lua
 				return luaCommentLine, i, end, true
 			}
 		case '"', '\'':
-			if i < fails.end(data[i]) {
+			if i < fails.end(data[i], limit) {
 				continue
 			}
 			end, ok, failed := matchLuaShortString(data, i, cut)
 			if !ok {
-				fails.set(data[i], failed)
+				fails.set(data[i], failed, limit)
 			}
 			if ok {
 				if data[i] == '"' {
@@ -157,26 +157,41 @@ func matchLuaLongBracket(data []byte, pos int, bracket byte) (int, bool) {
 // Such a scan stops at a newline or at the end of the data, and any quote of the same kind it passed was escaped, since
 // an unescaped one would have closed the string. A scan from that quote starts right after it, where the failed scan
 // also read a byte on its own, so it reads the same bytes from there and fails at the same place.
+// A scan that stopped at the end of the data only holds while the data ends at the same place, so it is forgotten once the limit moves
 type shortStringFails struct {
-	double int
-	single int
+	double shortStringFail
+	single shortStringFail
 }
 
-// end returns where the last failed scan for a quote byte stopped, or 0
-func (f *shortStringFails) end(quote byte) int {
+// shortStringFail is where one failed short string scan stopped, and the limit it stopped at when it ran out of data instead of reaching a newline
+type shortStringFail struct {
+	at    int
+	limit int
+}
+
+// end returns where the last failed scan for a quote byte stopped, or 0 when there is none that still holds for the limit
+func (f *shortStringFails) end(quote byte, limit int) int {
+	fail := f.single
 	if quote == '"' {
-		return f.double
+		fail = f.double
 	}
-	return f.single
+	if fail.limit >= 0 && fail.limit != limit {
+		return 0
+	}
+	return fail.at
 }
 
-// set records where a failed scan for a quote byte stopped
-func (f *shortStringFails) set(quote byte, at int) {
+// set records where a failed scan for a quote byte stopped, with the limit of the data it ran in
+func (f *shortStringFails) set(quote byte, at int, limit int) {
+	fail := shortStringFail{at: at, limit: -1}
+	if at >= limit {
+		fail.limit = limit
+	}
 	if quote == '"' {
-		f.double = at
+		f.double = fail
 		return
 	}
-	f.single = at
+	f.single = fail
 }
 
 // matchLuaShortString matches a quoted Lua string that has no raw newline, where a backslash escapes any byte but a newline, returning where it ends.
@@ -207,4 +222,90 @@ func matchLuaShortString(data []byte, pos int, cut bool) (end int, ok bool, fail
 	}
 
 	return 0, false, len(data)
+}
+
+// skipLuaBlockExact skips the body of a Lua block up to its closing brace as ngx_http_lua_conf_lua_block_parse and
+// ngx_http_lua_conf_read_lua_token do with nginx's read buffer, refills included. The module matches its patterns against
+// only what the buffer holds, refilling it whenever less than half is left, so the parser keeps the end of the buffer in
+// bufLast and matches up to it, reading the bytes past it only once nginx would have read them
+func (p *parser) skipLuaBlockExact() error {
+	level := 1
+	blockLine := p.line
+	for {
+		token, err := p.readLuaTokenExact(blockLine)
+		if err != nil {
+			return err
+		}
+
+		switch token {
+		case luaLeftCurly:
+			level++
+			blockLine = p.line
+		case luaRightCurly:
+			level--
+			if level == 0 {
+				return nil
+			}
+		}
+	}
+}
+
+// readLuaTokenExact reads one token of a Lua block as ngx_http_lua_conf_read_lua_token does, refilling the simulated
+// read buffer where the module refills it. blockLine is the line nginx names when the file ends inside the block.
+// When nothing in the buffer matches, the module keeps those bytes but goes on matching only from the bytes it reads
+// next, so they are skipped, and the newlines in them are not counted in the line nginx reports from then on
+func (p *parser) readLuaTokenExact(blockLine int) (luaToken, error) {
+	start := p.pos
+	startLine := p.line
+	half := p.bufSize / 2
+	for {
+		if p.pos >= p.bufLast || (p.bufLast-p.pos < half && p.bufLast < len(p.data)) {
+			if p.bufLast >= len(p.data) {
+				p.line = blockLine
+				return 0, errors.New("unexpected end of file, expecting terminating characters for lua code block")
+			}
+			if p.bufLast-start == p.bufSize {
+				p.line = startLine
+				return 0, errors.New("too long lua code block, probably missing terminating characters")
+			}
+			p.bufLast = min(len(p.data), start+p.bufSize)
+		}
+
+		token, matchStart, matchEnd, ok := nextLuaToken(p.data, p.pos, p.bufLast, false, &p.shortStrings)
+		if !ok {
+			if p.bufLast >= len(p.data) {
+				p.line = blockLine
+				return 0, errors.New("unexpected end of file, expecting terminating characters for lua code block")
+			}
+			if p.bufLast-p.pos == p.bufSize {
+				p.line = startLine
+				return 0, errors.New("too long lua code block, probably missing terminating characters")
+			}
+			start = p.pos
+			p.pos = p.bufLast
+			p.bufLast = min(len(p.data), start+p.bufSize)
+			continue
+		}
+
+		if token == luaLeftLongBracket || token == luaLeftLongComment {
+			p.line += bytes.Count(p.data[p.pos:matchStart], []byte("\n"))
+			p.pos = matchStart
+
+			open := matchStart
+			if token == luaLeftLongComment {
+				open += 2
+			}
+
+			closer := []byte("]" + string(p.data[open+1:matchEnd-1]) + "]")
+			index := bytes.Index(p.data[matchEnd:p.bufLast], closer)
+			if index < 0 {
+				return 0, fmt.Errorf(`Lua code block missing the closing long bracket "%s", the inlined Lua code may be too long`, closer)
+			}
+			matchEnd += index + len(closer)
+		}
+
+		p.line += bytes.Count(p.data[p.pos:matchEnd], []byte("\n"))
+		p.pos = matchEnd
+		return token, nil
+	}
 }
