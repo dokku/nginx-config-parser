@@ -8,7 +8,6 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
-	"strings"
 )
 
 // luaToken is a token found by lua-nginx-module's lexer
@@ -33,7 +32,7 @@ func (p *parser) skipLuaBlock() error {
 	for {
 		searchStart := p.pos
 		limit := min(len(p.data), searchStart+luaBlockWindow+1)
-		token, matchStart, matchEnd, ok := nextLuaToken(p.data, p.pos, limit)
+		token, matchStart, matchEnd, ok := nextLuaToken(p.data, p.pos, limit, &p.shortStrings)
 		if !ok && limit < len(p.data) {
 			return fmt.Errorf("lua code block has a string, comment or stretch of code without braces longer than %d bytes, which cannot be checked", luaBlockWindow)
 		}
@@ -63,7 +62,7 @@ func (p *parser) skipLuaBlock() error {
 			return fmt.Errorf("lua code block has a string, comment or stretch of code without braces longer than %d bytes, which cannot be checked", luaBlockWindow)
 		}
 
-		p.line += strings.Count(string(p.data[p.pos:matchEnd]), "\n")
+		p.line += bytes.Count(p.data[p.pos:matchEnd], []byte("\n"))
 		p.pos = matchEnd
 
 		switch token {
@@ -84,7 +83,10 @@ func (p *parser) skipLuaBlock() error {
 // For a short string this is stricter than lua-nginx-module: a quote not closed before the next newline does not match there,
 // so the module skips it and counts any braces after it, wherever the buffer ends. Whether the string closes or fails cannot be
 // told within the window, so the parser refuses the stretch instead of scanning past the window to find out
-func nextLuaToken(data []byte, pos int, limit int) (luaToken, int, int, bool) {
+//
+// fails remembers where earlier short string scans failed, so an opening quote inside a stretch a failed scan of the
+// same quote already covered is not scanned again, which keeps a line full of escaped quotes from taking quadratic time
+func nextLuaToken(data []byte, pos int, limit int, fails *shortStringFails) (luaToken, int, int, bool) {
 	cut := limit < len(data)
 	data = data[:limit]
 	for i := pos; i < len(data); i++ {
@@ -114,7 +116,14 @@ func nextLuaToken(data []byte, pos int, limit int) (luaToken, int, int, bool) {
 				return luaCommentLine, i, end, true
 			}
 		case '"', '\'':
-			if end, ok := matchLuaShortString(data, i, cut); ok {
+			if i < fails.end(data[i]) {
+				continue
+			}
+			end, ok, failed := matchLuaShortString(data, i, cut)
+			if !ok {
+				fails.set(data[i], failed)
+			}
+			if ok {
 				if data[i] == '"' {
 					return luaDoubleQuoted, i, end, true
 				}
@@ -144,31 +153,58 @@ func matchLuaLongBracket(data []byte, pos int, bracket byte) (int, bool) {
 	return 0, false
 }
 
+// shortStringFails holds, for each quote byte, where the last short string scan that found no closing quote stopped.
+// Such a scan stops at a newline or at the end of the data, and any quote of the same kind it passed was escaped, since
+// an unescaped one would have closed the string. A scan from that quote starts right after it, where the failed scan
+// also read a byte on its own, so it reads the same bytes from there and fails at the same place.
+type shortStringFails struct {
+	double int
+	single int
+}
+
+// end returns where the last failed scan for a quote byte stopped, or 0
+func (f *shortStringFails) end(quote byte) int {
+	if quote == '"' {
+		return f.double
+	}
+	return f.single
+}
+
+// set records where a failed scan for a quote byte stopped
+func (f *shortStringFails) set(quote byte, at int) {
+	if quote == '"' {
+		f.double = at
+		return
+	}
+	f.single = at
+}
+
 // matchLuaShortString matches a quoted Lua string that has no raw newline, where a backslash escapes any byte but a newline, returning where it ends.
 // When cut is set, data stops short of the real end, and a string still open there is taken to end with the data,
-// which refuses it as too long even when lua-nginx-module would go on to find it unclosed and skip the quote
-func matchLuaShortString(data []byte, pos int, cut bool) (int, bool) {
+// which refuses it as too long even when lua-nginx-module would go on to find it unclosed and skip the quote.
+// When the string does not match, failed is where the scan stopped: the newline that ends it, or the end of the data.
+func matchLuaShortString(data []byte, pos int, cut bool) (end int, ok bool, failed int) {
 	quote := data[pos]
 	for i := pos + 1; i < len(data); i++ {
 		switch data[i] {
 		case quote:
-			return i + 1, true
+			return i + 1, true, 0
 		case '\n':
-			return 0, false
+			return 0, false, i
 		case '\\':
 			if i+1 >= len(data) && cut {
-				return len(data), true
+				return len(data), true, 0
 			}
 			if i+1 >= len(data) || data[i+1] == '\n' {
-				return 0, false
+				return 0, false, i + 1
 			}
 			i++
 		}
 	}
 
 	if cut {
-		return len(data), true
+		return len(data), true, 0
 	}
 
-	return 0, false
+	return 0, false, len(data)
 }

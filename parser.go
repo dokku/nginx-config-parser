@@ -91,7 +91,16 @@ type ParseOptions struct {
 	// MaxDepth is how deep blocks may nest, counting the outermost block as depth 1 and Lua blocks like any other block.
 	// A block nested deeper returns an error before the parser reads into it. Zero or less means DefaultMaxDepth
 	MaxDepth int
+
+	// MaxStatements is how many statements the file may hold, blocks, Lua blocks and the statements inside blocks
+	// included. Parsing stops with an error wrapping ErrTooManyStatements at the first statement past it, without
+	// reading the rest of the file. Zero or less means no limit
+	MaxStatements int
 }
+
+// ErrTooManyStatements is wrapped by the error Parse returns when a file holds more statements than
+// ParseOptions.MaxStatements
+var ErrTooManyStatements = errors.New("too many statements")
 
 // maxDepth returns the nesting limit the options set
 func (o ParseOptions) maxDepth() int {
@@ -133,7 +142,7 @@ func ParseWithOptions(data []byte, file string, options ParseOptions) ([]*Statem
 		return nil, fmt.Errorf("%s:%d: config contains a NUL byte, which nginx's file calls would read as the end of a path", file, line)
 	}
 
-	parser := &parser{data: data, file: file, line: 1, maxDepth: options.maxDepth()}
+	parser := &parser{data: data, file: file, line: 1, maxDepth: options.maxDepth(), maxStatements: options.MaxStatements}
 	statements, err := parser.parseBlock(0)
 	if err != nil {
 		return nil, fmt.Errorf("%s:%d: %w", file, parser.line, err)
@@ -149,6 +158,13 @@ type parser struct {
 	pos      int
 	line     int
 	maxDepth int
+
+	// maxStatements is how many statements the file may hold, or zero or less for no limit, and statements counts them
+	maxStatements int
+	statements    int
+
+	// shortStrings remembers the short string scans in Lua blocks that found no closing quote
+	shortStrings shortStringFails
 }
 
 // tokenResult is how a run of ngx_conf_read_token ends
@@ -183,6 +199,11 @@ func (p *parser) parseBlock(depth int) ([]*Statement, error) {
 				return nil, errors.New(`unexpected "}"`)
 			}
 			return statements, nil
+		}
+
+		p.statements++
+		if p.maxStatements > 0 && p.statements > p.maxStatements {
+			return nil, fmt.Errorf("%w: more than %d in one file", ErrTooManyStatements, p.maxStatements)
 		}
 
 		statement := &Statement{File: p.file, Line: line, Tokens: tokens}
